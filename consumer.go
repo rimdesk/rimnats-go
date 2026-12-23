@@ -5,6 +5,7 @@ package rimnats
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -24,6 +25,61 @@ type Subscriber interface {
 	Handler(ctx context.Context, msg proto.Message, m jetstream.Msg) error
 }
 
+// maxDeliveries is how often a message is delivered before it is given up on. With
+// retryDelays that takes about a day, long enough for an outage to end.
+const maxDeliveries = 50
+
+// retryDelays are the waits before the next deliveries; the last one repeats.
+var retryDelays = []time.Duration{time.Second, 5 * time.Second, 30 * time.Second, 2 * time.Minute, 10 * time.Minute, 30 * time.Minute}
+
+func retryDelay(delivered uint64) time.Duration {
+	return retryDelays[min(max(delivered, 1), uint64(len(retryDelays)))-1]
+}
+
+func consumerConfig(subject, durable string) jetstream.ConsumerConfig {
+	return jetstream.ConsumerConfig{
+		Name:          durable,
+		Durable:       durable,
+		AckWait:       30 * time.Second,
+		FilterSubject: subject,
+		MaxDeliver:    maxDeliveries,
+	}
+}
+
+// delayedMsg makes Nak wait before the message is delivered again. Handlers call
+// Nak themselves, and a plain one brings the message back at once.
+type delayedMsg struct {
+	jetstream.Msg
+	delivered uint64
+}
+
+func (m *delayedMsg) Nak() error { return m.NakWithDelay(retryDelay(m.delivered)) }
+
+// handle decodes a message and passes it to the handler.
+func (n *rimNats) handle(ctx context.Context, m jetstream.Msg, factory func() proto.Message, handler ProtoHandler) {
+	message := &delayedMsg{Msg: m, delivered: 1}
+	if metadata, err := m.Metadata(); err == nil {
+		message.delivered = metadata.NumDelivered
+	}
+
+	msg := factory()
+	err := proto.Unmarshal(m.Data(), msg)
+	if err != nil {
+		err = fmt.Errorf("failed to decode protobuf: %w", err)
+	} else {
+		err = handler(ctx, msg, message)
+	}
+	if err == nil {
+		return
+	}
+	if message.delivered >= maxDeliveries {
+		n.loggR.Error("🚨 [ rimnats ]: gave up on a message for %s after %d deliveries: %v", m.Subject(), message.delivered, err)
+	} else if n.cfg.Debug {
+		n.loggR.Info("🚨 [ rimnats ]: handler error: %v", err)
+	}
+	_ = message.Nak()
+}
+
 // Subscribe sets up a subscription to a NATS subject with protobuf message handling.
 // It automatically decodes incoming messages using the provided protobuf message factory
 // and processes them with the specified handler.
@@ -40,6 +96,8 @@ type Subscriber interface {
 //   - Uses durable subscriptions for message persistence
 //   - Requires manual message acknowledgment
 //   - Sets a 30-second acknowledgment timeout
+//   - Delivers a message that fails again after a delay that grows from a second
+//     to half an hour, and gives up after about a day (maxDeliveries)
 //
 // Returns:
 //   - error: Returns an error if the subscription setup fails
@@ -57,12 +115,7 @@ func (n *rimNats) Subscribe(
 		return err
 	}
 
-	consumer, err := jetStream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
-		Name:          durable,
-		Durable:       durable,
-		AckWait:       30 * time.Second,
-		FilterSubject: subject,
-	})
+	consumer, err := jetStream.CreateOrUpdateConsumer(ctx, consumerConfig(subject, durable))
 	if err != nil {
 		n.loggR.Error("🚨 [ rimnats ]: failed to create consumer: %v", err)
 		return err
@@ -70,26 +123,7 @@ func (n *rimNats) Subscribe(
 
 	// Subscribe to the subject with the provided options
 	_, err = consumer.Consume(func(m jetstream.Msg) {
-		// Create a new instance of the protobuf message
-		msg := factory()
-		if err := proto.Unmarshal(m.Data(), msg); err != nil {
-			if n.cfg.Debug {
-				n.loggR.Info("🚨 [ rimnats ]: failed to decode protobuf: %v", err)
-			}
-
-			_ = m.Nak() // NACK to let NATS know we couldn't process the message
-			return
-		}
-
-		// Call the handler to process the message
-		if err := handler(ctx, msg, m); err != nil {
-			if n.cfg.Debug {
-				n.loggR.Info("🚨 [ rimnats ]: handler error: %v", err)
-			}
-
-			_ = m.Nak() // NACK if the handler fails
-			return
-		}
+		n.handle(ctx, m, factory, handler)
 	}, opts...)
 
 	if err != nil {
