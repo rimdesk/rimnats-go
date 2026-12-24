@@ -83,7 +83,6 @@ type nexorConfig struct {
 	ClientName string        // Name of the client used for connection identification
 	Debug      bool          // Enable debug mode for verbose logging
 	MaxConn    int           // Maximum number of allowed connections
-	MaxRecon   int           // Maximum number of reconnection attempts
 	ReconWait  int           // Time to wait between reconnection attempts in seconds
 	Opts       []nats.Option // Opts specifies additional NATS options for configuring the client connection or behavior.
 }
@@ -107,7 +106,9 @@ func getConfig() *nexorConfig {
 	}
 
 	if maxWaitValue := os.Getenv("RIMNATS.MAX_RECONNECT_WAIT"); maxWaitValue != "" {
-		maxWait, _ = strconv.Atoi(maxWaitValue)
+		if seconds, err := strconv.Atoi(maxWaitValue); err == nil && seconds > 0 {
+			maxWait = seconds
+		}
 	}
 
 	return &nexorConfig{
@@ -135,23 +136,32 @@ func getLogger() *logs.BeeLogger {
 }
 
 // New creates a new Rimnats instance connected to the specified NATS server.
-// It accepts a URL string and optional NATS options. If no options are provided,
-// it uses default configuration values from environment variables.
+// It accepts a URL string and optional NATS options, which take precedence over
+// the defaults and the values from environment variables.
 // Returns a configured Rimnats instance and any error encountered during connection.
 func New(url string, opts ...nats.Option) Client {
 	cfg := getConfig()
 	cfg.Url = url
-	cfg.Opts = opts
+	n := &rimNats{cfg: cfg, loggR: getLogger()}
+	cfg.Opts = append(n.defaultOptions(), opts...)
+	return n
+}
 
-	if len(opts) == 0 {
-		opts = []nats.Option{
-			nats.Name(cfg.ClientName),
-			nats.MaxReconnects(cfg.MaxRecon),
-			nats.ReconnectWait(time.Duration(cfg.ReconWait) * time.Second),
-		}
+// defaultOptions keep the connection for as long as the service runs. By itself
+// the NATS client gives up for good after 60 attempts, about two minutes: the
+// service then goes on without receiving or sending anything.
+func (n *rimNats) defaultOptions() []nats.Option {
+	return []nats.Option{
+		nats.Name(n.cfg.ClientName),
+		nats.MaxReconnects(-1),
+		nats.ReconnectWait(time.Duration(n.cfg.ReconWait) * time.Second),
+		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
+			n.loggR.Warn("🔌 [ rimnats ]: lost the connection to NATS, trying again until it is back: %v", err)
+		}),
+		nats.ReconnectHandler(func(conn *nats.Conn) {
+			n.loggR.Info("🔌 [ rimnats ]: connected to NATS again: %s", conn.ConnectedUrlRedacted())
+		}),
 	}
-
-	return &rimNats{cfg: cfg, loggR: getLogger()}
 }
 
 // Close safely closes the NATS connection.
